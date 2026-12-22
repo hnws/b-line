@@ -128,6 +128,11 @@ target_compile_definitions(xenithium-test-ds41-ref PRIVATE XENITHIUM_SOURCE_DIR=
 xenithium_test(ds41-fixes SOURCE host/ds41_fixes.cpp LIBS xenithium_model)
 target_compile_definitions(xenithium-test-ds41-fixes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+# v1.5 clean-room cross-model Engram graft host core gate: UTF-8 holdback/fuzz, tree clone/rollback, Layer-1 Plan/RowCache, adapter loader, alpha=0 bypass, CLI flags, spill-tag & clean-room IP check
+xenithium_test(engram-graft-host LIBS xenithium_engram_graft xenithium_model xenithium_serve Threads::Threads)
+target_sources(xenithium-test-engram-graft-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+target_compile_definitions(xenithium-test-engram-graft-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
 xenithium_test(kernels GPU LIBS xenithium_kernels)

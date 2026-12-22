@@ -179,6 +179,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | [connect.md](docs/connect.md) | OpenAI (`/v1/chat/completions`, `/v1/responses`) &amp; Anthropic (`/v1/messages`) API + coding tools |
 | [bench-guide.md](docs/bench-guide.md) | Running reproducible `bline-bench` (`xenithium-bench`) suites &amp; comparing servers |
 | [drafting.md](docs/drafting.md) | DFlash-2 &amp; DBlaze speculative decoding details |
+| [engram-graft.md](docs/engram-graft.md) | **v1.5.0-rc1 Pre-Release (Opt-In):** Clean-room Apache-2.0 cross-model Layer-1 Engram grafting (`--engram-graft`) |
 | [troubleshooting.md](docs/troubleshooting.md) | PCIe topology, chipset slots (`XEN_P2P_MODE=host`), kernels, RAM &amp; containers |
 | [upstream-reference.md](docs/upstream-reference.md) | Archived upstream reference tables, kernel map &amp; architecture overview |
 

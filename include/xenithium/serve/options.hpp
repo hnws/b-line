@@ -175,6 +175,10 @@ struct Options {
 
   // ---- adapters ----
   std::string lora;  // a PEFT LoRA adapter directory (adapter_model.safetensors + adapter_config.json); qwen35 / llama only
+  // v1.5 clean-room Layer-1 Engram graft (opt-in; completely disabled when engram_graft is empty)
+  std::string engram_graft;         // --engram-graft FILE (bline-engram-graft-v1 .safetensors)
+  std::string engram_tables;        // --engram-tables DIR (directory holding engram-L1.json or engram.json)
+  double engram_graft_alpha = 1.0;  // --engram-graft-alpha F (>= 0; 0.0 = bit-exact bypass)
 
   // ---- prefix cache ----
   int prefix_cache = 1;

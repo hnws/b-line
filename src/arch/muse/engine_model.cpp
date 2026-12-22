@@ -12,6 +12,8 @@
 // partials are summed on the two-card wire (kernels/comm/wire.hpp pair_reduce_rows); attention splits the q / kv heads
 // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
 #include "xenithium/arch/muse/engine_model.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/arch/muse/vision.hpp"
 
 #include <sys/mman.h>
@@ -236,15 +238,17 @@ struct EngineModel::Impl {
   int fetch_done = 0;
   using StepExec = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   struct StepGraphEntry {
+    std::vector<StepExec> exec_l0;
     std::vector<StepExec> exec;
     uint32_t par_delta = 0;
   };
-  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1)
-  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int>;
+  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active)
+  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool>;
   std::map<StepGraphKey, StepGraphEntry> step_graphs;
   bool graphs_on = true;
   bool graphs_logged = false;
   MuseVisionStore *vision_store = nullptr;
+  engram_graft::GraftLayer *graft = nullptr;
   std::string model_dir;
 
   // Tier-2 KV spill/restore (Host-RAM swap via --kv-spill-dir ram, or persistent CRC32-checked NVMe KvSpill).
@@ -589,7 +593,10 @@ struct EngineModel::Impl {
       mix_str(opts.drafter_dir);
     }
     mix_str(model_dir);
-    spill_tag = h ? h : 1ULL;
+    uint64_t base_tag = h ? h : 1ULL;
+    spill_tag = engram_graft::combine_spill_tag(
+        base_tag, opts.engram_graft_sha256, opts.engram_graft_alpha, opts.engram_graft_tau);
+    if (spill_tag == 0ULL) spill_tag = 1ULL;
   }
 
   void reset_slot_transient(int slot) {
@@ -1988,6 +1995,7 @@ struct EngineModel::Impl {
     const bool use_graph = sp.decode_head && graphs_on && rows <= wide_tree_rows && !rs && !do_p && !debug && !mix_on &&
                            (!sp.img_spans || sp.img_spans->empty()) &&
                            (sp.multi_slot || pos0_single > 0);
+    const bool graft_on = (graft != nullptr && !rs && graft->alpha() != 0.0f);
     for (int c = 0; c < C; ++c) {
       CardState &S = cs[static_cast<size_t>(c)];
       const int r0 = rs ? (c == 0 ? 0 : rows / 2) : 0;
@@ -2035,32 +2043,34 @@ struct EngineModel::Impl {
     const int lr = rs ? 1 : 0;  // the card holding the last row (TP1: card 0 = the whole step)
     CardState &L = cs[static_cast<size_t>(lr)];
     const int last_row = L.rows_c - 1;
-    auto submit_body = [&]() {
-      for (int c = 0; c < C; ++c) {
-        CardState &S = cs[static_cast<size_t>(c)];
-        sycl::queue &q = fab.compute(static_cast<size_t>(c));
-        if (S.embed_m.valid()) mix::embed_norm_q8(q, S.embed_m, S.ids_d, S.rows_c, cfg.rms_eps, S.res);
-        else gpu::embed_norm(q, S.embed, S.ids_d, S.rows_c, cfg.rms_eps, S.res);
-      }
-      if (sp.img_spans && !sp.img_spans->empty()) {
+    auto submit_body = [&](bool in_graph, int l_lo, int l_hi) {
+      if (l_lo == 0) {
         for (int c = 0; c < C; ++c) {
           CardState &S = cs[static_cast<size_t>(c)];
           sycl::queue &q = fab.compute(static_cast<size_t>(c));
-          for (const ImageEmbedSpan &is : *sp.img_spans) {
-            const int lo = std::max(is.row0, S.row0);
-            const int hi = std::min(is.row0 + is.len, S.row0 + S.rows_c);
-            if (hi > lo) {
-              const int off_in = lo - is.row0;
-              const int off_out = lo - S.row0;
-              q.memcpy(S.res + static_cast<size_t>(off_out) * D,
-                       is.data + static_cast<size_t>(off_in) * D,
-                       static_cast<size_t>(hi - lo) * D * sizeof(bf16));
+          if (S.embed_m.valid()) mix::embed_norm_q8(q, S.embed_m, S.ids_d, S.rows_c, cfg.rms_eps, S.res);
+          else gpu::embed_norm(q, S.embed, S.ids_d, S.rows_c, cfg.rms_eps, S.res);
+        }
+        if (sp.img_spans && !sp.img_spans->empty()) {
+          for (int c = 0; c < C; ++c) {
+            CardState &S = cs[static_cast<size_t>(c)];
+            sycl::queue &q = fab.compute(static_cast<size_t>(c));
+            for (const ImageEmbedSpan &is : *sp.img_spans) {
+              const int lo = std::max(is.row0, S.row0);
+              const int hi = std::min(is.row0 + is.len, S.row0 + S.rows_c);
+              if (hi > lo) {
+                const int off_in = lo - is.row0;
+                const int off_out = lo - S.row0;
+                q.memcpy(S.res + static_cast<size_t>(off_out) * D,
+                         is.data + static_cast<size_t>(off_in) * D,
+                         static_cast<size_t>(hi - lo) * D * sizeof(bf16));
+              }
             }
           }
         }
+        if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.embed_ms += ms(t0, t1); t0 = t1; }
+        if (tap0) tap("embed", cs[0].res, static_cast<size_t>(cs[0].rows_c) * D, true);
       }
-      if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.embed_ms += ms(t0, t1); t0 = t1; }
-    if (tap0) tap("embed", cs[0].res, static_cast<size_t>(cs[0].rows_c) * D, true);
     auto can_qat_qkvg = [&](int c, int layer_idx) -> bool {
       const CardState &S = cs[static_cast<size_t>(c)];
       const LayerW &w = S.layers[static_cast<size_t>(layer_idx)];
@@ -2087,7 +2097,7 @@ struct EngineModel::Impl {
     //   0 qkvg GEMM   1 qk_prep + attention + gate   2 o GEMM + quant + send1   3 wait1 + pair requant + send2   4 wait2 + tail (post-norm, rmsnorm, prequant)
     //   5 gate/up GEMM + swiglu   6 down GEMM + quant + send1   7 wait1 + requant + send2   8 wait2 + tail
     // Each lane owns a private qat_aq/sa/rs region (row r0 at r0 * maxK) so no lane's prequant aliases another lane's GEMM input.
-    const bool wave_ok = wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
+    const bool wave_ok = !graft_on && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
         !sp.multi_slot && !sp.is_tree && qat_used(rows) && [&] {
           for (int l = 0; l < cfg.layers; ++l)
             for (int c = 0; c < C; ++c) {
@@ -2272,7 +2282,7 @@ struct EngineModel::Impl {
                      std::chrono::duration<double, std::milli>(tw2 - tw0).count());
       }
     }
-    for (int l = 0; l < (wave_ok ? 0 : cfg.layers); ++l) {
+    for (int l = l_lo; l < (wave_ok ? 0 : l_hi); ++l) {
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
       const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
           [&] { for (int c = 0; c < C; ++c) { const LayerW &w = cs[static_cast<size_t>(c)].layers[static_cast<size_t>(l)];
@@ -2285,8 +2295,24 @@ struct EngineModel::Impl {
           dflash->capture(c, fab.compute(static_cast<size_t>(c)), fi, cs[static_cast<size_t>(c)].res, cs[static_cast<size_t>(c)].rows_c, fd);
         }
       }
+      if (graft_on && l == 1) {
+        if (in_graph) {
+          for (int c = 0; c < C; ++c)
+            graft->apply_layer1_device(c, fab.compute(static_cast<size_t>(c)), cs[static_cast<size_t>(c)].res,
+                                       cs[static_cast<size_t>(c)].rows_c);
+        } else if (rows <= graft->max_rows()) {
+          graft->upload_staged_all(rows);
+          for (int c = 0; c < C; ++c)
+            graft->apply_layer1_device(c, fab.compute(static_cast<size_t>(c)), cs[static_cast<size_t>(c)].res,
+                                       cs[static_cast<size_t>(c)].rows_c);
+        } else {
+          std::vector<bf16 *> h_devs(static_cast<size_t>(C));
+          for (int c = 0; c < C; ++c) h_devs[static_cast<size_t>(c)] = cs[static_cast<size_t>(c)].res;
+          graft->apply_prefill_tiled(h_devs, rows);
+        }
+      }
       if (do_p) t0 = now();
-      if (!fuse_norm || l == 0) {
+      if (!fuse_norm || l == 0 || (graft_on && l == 1)) {
         for (int c = 0; c < C; ++c) {
           CardState &S = cs[static_cast<size_t>(c)];
           gpu::rmsnorm_rows(fab.compute(static_cast<size_t>(c)), S.res, S.layers[static_cast<size_t>(l)].in_norm, D, cfg.rms_eps, S.rows_c, S.xn, true);
@@ -2568,7 +2594,7 @@ struct EngineModel::Impl {
                 CardState &S = cs[static_cast<size_t>(c)];
                 const LayerW &w = S.layers[static_cast<size_t>(l)];
                 const bf16 *next_norm = next_is_layer ? S.layers[static_cast<size_t>(l + 1)].in_norm : S.final_norm;
-                const bool dq = next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c);
+                const bool dq = (graft_on && l == 0) ? false : (next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c));
                 if (next_is_layer) qat_ready_qkvg[static_cast<size_t>(c)] = dq;
                 else qat_ready_head[static_cast<size_t>(c)] = dq;
                 const bool keep_xn = (!next_is_layer && cap_on);
@@ -2580,7 +2606,7 @@ struct EngineModel::Impl {
           LayerW &w = S.layers[static_cast<size_t>(l)];
           const int cnt = S.rows_c;
           const bf16 *next_norm = next_is_layer ? S.layers[static_cast<size_t>(l + 1)].in_norm : S.final_norm;
-          const bool do_qat = next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c);
+          const bool do_qat = (graft_on && l == 0) ? false : (next_is_layer ? can_qat_qkvg(c, l + 1) : can_qat_head(c));
           if (next_is_layer) qat_ready_qkvg[static_cast<size_t>(c)] = do_qat;
           else qat_ready_head[static_cast<size_t>(c)] = do_qat;
           const bool keep_xn = (!next_is_layer && cap_on);
@@ -2624,6 +2650,7 @@ struct EngineModel::Impl {
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
       }
     }
+    if (l_hi == cfg.layers) {
     if (!fuse_norm) {
       for (int c = 0; c < C; ++c) {
         CardState &S = cs[static_cast<size_t>(c)];
@@ -2663,54 +2690,78 @@ struct EngineModel::Impl {
         }
       }
       qat_ready_head = {false, false, false, false};
+    }
     };
     if (use_graph) {
-      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0};
+      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on};
       auto git = step_graphs.find(gkey);
       bool replayed = false;
       if (git == step_graphs.end()) {
         namespace sx = sycl::ext::oneapi::experimental;
         const uint32_t par0 = pf_parity;
-        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
-        for (int c = 0; c < C; ++c) gs.emplace_back(fab.compute(static_cast<size_t>(c)).get_context(), fab.compute(static_cast<size_t>(c)).get_device());
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs0;
+        std::vector<sx::command_graph<sx::graph_state::modifiable>> gs1;
+        if (graft_on) {
+          for (int c = 0; c < C; ++c) gs0.emplace_back(fab.compute(static_cast<size_t>(c)).get_context(), fab.compute(static_cast<size_t>(c)).get_device());
+        }
+        for (int c = 0; c < C; ++c) gs1.emplace_back(fab.compute(static_cast<size_t>(c)).get_context(), fab.compute(static_cast<size_t>(c)).get_device());
         bool rec_ok = false;
         try {
-          for (int c = 0; c < C; ++c) gs[static_cast<size_t>(c)].begin_recording(fab.compute(static_cast<size_t>(c)));
-          submit_body();
-          for (int c = 0; c < C; ++c) gs[static_cast<size_t>(c)].end_recording();
+          if (graft_on) {
+            for (int c = 0; c < C; ++c) gs0[static_cast<size_t>(c)].begin_recording(fab.compute(static_cast<size_t>(c)));
+            submit_body(true, 0, 1);
+            for (int c = 0; c < C; ++c) gs0[static_cast<size_t>(c)].end_recording();
+            for (int c = 0; c < C; ++c) gs1[static_cast<size_t>(c)].begin_recording(fab.compute(static_cast<size_t>(c)));
+            submit_body(true, 1, cfg.layers);
+            for (int c = 0; c < C; ++c) gs1[static_cast<size_t>(c)].end_recording();
+          } else {
+            for (int c = 0; c < C; ++c) gs1[static_cast<size_t>(c)].begin_recording(fab.compute(static_cast<size_t>(c)));
+            submit_body(true, 0, cfg.layers);
+            for (int c = 0; c < C; ++c) gs1[static_cast<size_t>(c)].end_recording();
+          }
           StepGraphEntry ent;
           ent.par_delta = pf_parity - par0;
-          for (int c = 0; c < C; ++c) ent.exec.push_back(gs[static_cast<size_t>(c)].finalize());
+          if (graft_on) {
+            for (int c = 0; c < C; ++c) ent.exec_l0.push_back(gs0[static_cast<size_t>(c)].finalize());
+          }
+          for (int c = 0; c < C; ++c) ent.exec.push_back(gs1[static_cast<size_t>(c)].finalize());
           pf_parity = par0;
           if (step_graphs.size() >= 64) { for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait(); step_graphs.clear(); }
           git = step_graphs.emplace(gkey, std::move(ent)).first;
           rec_ok = true;
           if (!graphs_logged) {
             graphs_logged = true;
-            std::fprintf(stderr, "muse: SYCL step graph recorded (segs=%dx%d, C=%d, tree=%d, qat=%d, ms=%d)\n",
-                         sp.n_segs, sp.seg_m, C, static_cast<int>(sp.is_tree), static_cast<int>(qat_used(rows)), static_cast<int>(sp.multi_slot));
+            std::fprintf(stderr, "muse: SYCL step graph recorded (segs=%dx%d, C=%d, tree=%d, qat=%d, ms=%d, graft=%d)\n",
+                         sp.n_segs, sp.seg_m, C, static_cast<int>(sp.is_tree), static_cast<int>(qat_used(rows)), static_cast<int>(sp.multi_slot), static_cast<int>(graft_on));
           }
         } catch (const std::exception &ex) {
-          for (int c = 0; c < C; ++c) {
-            try { gs[static_cast<size_t>(c)].end_recording(); } catch (...) {}
-          }
+          for (auto &g : gs0) { try { g.end_recording(); } catch (...) {} }
+          for (auto &g : gs1) { try { g.end_recording(); } catch (...) {} }
           pf_parity = par0;
           graphs_on = false;
           std::fprintf(stderr, "muse: SYCL step graph unavailable (%s), running eager\n", ex.what());
         }
         if (rec_ok) {
+          if (graft_on) {
+            for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+            graft->upload_staged_all(rows);
+          }
           for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
           pf_parity += git->second.par_delta;
           replayed = true;
         }
       } else {
+        if (graft_on) {
+          for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec_l0[static_cast<size_t>(c)]);
+          graft->upload_staged_all(rows);
+        }
         for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).ext_oneapi_graph(git->second.exec[static_cast<size_t>(c)]);
         pf_parity += git->second.par_delta;
         replayed = true;
       }
-      if (!replayed) submit_body();
+      if (!replayed) submit_body(false, 0, cfg.layers);
     } else {
-      submit_body();
+      submit_body(false, 0, cfg.layers);
     }
     if (sp.decode_head) {
       const int fT = fetch_arm;
@@ -2828,7 +2879,10 @@ int64_t EngineModel::kv_fill_tokens() const {
   return n;
 }
 void EngineModel::kv_release(int slot) {
-  if (slot >= 0 && slot < impl_->num_slots) impl_->pos[static_cast<size_t>(slot)] = 0;
+  if (slot >= 0 && slot < impl_->num_slots) {
+    impl_->pos[static_cast<size_t>(slot)] = 0;
+    if (impl_->graft) impl_->graft->reset_slot(slot);
+  }
 }
 
 int EngineModel::draft_depth(int sequences) const {
@@ -2847,6 +2901,7 @@ void EngineModel::begin(int slot) {
   if (slot < 0 || slot >= impl_->num_slots) fail("begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   impl_->pos[static_cast<size_t>(slot)] = 0;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
+  if (impl_->graft) impl_->graft->reset_slot(slot);
   if (impl_->dflash) impl_->dflash->settle(slot, 0);
   if (impl_->num_slots == 1) {
     impl_->last_pick = -1;
@@ -2919,6 +2974,7 @@ int EngineModel::snap_save(int slot) {
     impl_->copy_rings(slot, s, true);
     s.pos = impl_->pos[static_cast<size_t>(slot)];
     s.slot = slot;
+    if (impl_->graft) impl_->graft->snap_save(slot, static_cast<int>(id));
     return static_cast<int>(id);
   }
   return -1;
@@ -2935,6 +2991,7 @@ void EngineModel::snap_restore(int slot, int id) {
   impl_->copy_rings(slot, s, false);
   impl_->pos[static_cast<size_t>(slot)] = s.pos;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
+  if (impl_->graft) impl_->graft->snap_restore(slot, id);
   impl_->last_pick = -1;
   impl_->logits_on_device = false;
   impl_->verify_logits_in_gu = false;
@@ -2952,6 +3009,7 @@ void EngineModel::snap_fork(int dst, int src, int id) {
   impl_->copy_rings(dst, s, false);
   impl_->pos[static_cast<size_t>(dst)] = s.pos;
   impl_->tree_parents_[static_cast<size_t>(dst)].clear();
+  if (impl_->graft) impl_->graft->snap_fork(dst, id);
   impl_->last_pick = -1;
   impl_->logits_on_device = false;
   impl_->verify_logits_in_gu = false;
@@ -2961,9 +3019,19 @@ void EngineModel::snap_free(int id) {
   if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
   impl_->snaps[static_cast<size_t>(id)].pos = 0;
   impl_->snaps[static_cast<size_t>(id)].slot = -1;
+  if (impl_->graft) impl_->graft->snap_free(id);
 }
 
 void EngineModel::set_vision_store(MuseVisionStore *store) { impl_->vision_store = store; }
+
+void EngineModel::set_engram_graft(engram_graft::GraftLayer *graft) {
+  if (impl_->graft != graft) {
+    for (int c = 0; c < impl_->C; ++c) impl_->fab.compute(static_cast<size_t>(c)).wait();
+    impl_->step_graphs.clear();
+  }
+  impl_->graft = graft;
+  if (graft) graft->init_slots(impl_->num_slots, static_cast<int>(impl_->snaps.size()));
+}
 
 void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   (void)next;
@@ -2998,6 +3066,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   }
   const int64_t p0 = impl_->pos[static_cast<size_t>(slot)];
   check_context(p0, n, impl_->max_ctx);
+  if (impl_->graft) impl_->graft->begin_prefill_chunk(slot, tokens, n);
   Impl::RunSpec sp;
   sp.n_segs = 1;
   sp.seg_m = n;
@@ -3061,6 +3130,7 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
   impl_->verify_p0s = p0s;
   impl_->verify_seg_rows = 1;
   impl_->verify_rows = N;
+  if (impl_->graft) impl_->graft->begin_step_batch(slots, tokens);
   Impl::RunSpec sp;
   sp.n_segs = N;
   sp.seg_m = 1;
@@ -3188,6 +3258,12 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   impl_->verify_seg_rows = sr;
   impl_->verify_rows = N * sr;
   impl_->verify_is_tree = is_tree;
+  if (impl_->graft) {
+    std::vector<int> seg_lens(static_cast<size_t>(N), sr);
+    std::vector<const int *> seg_parents(static_cast<size_t>(N), nullptr);
+    for (int k = 0; k < N; ++k) seg_parents[static_cast<size_t>(k)] = segs[static_cast<size_t>(k)].parent;
+    impl_->graft->begin_verify_segments(impl_->verify_slots, seg_lens, toks.data(), seg_parents);
+  }
   Impl::RunSpec sp;
   sp.n_segs = N;
   sp.seg_m = sr;
@@ -3225,6 +3301,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
     const int64_t p0 = impl_->verify_p0s[0];
     if (x.n < 1 || x.n > R || !x.next) fail("accept: rows/keep");
     impl_->pos[static_cast<size_t>(slot)] = p0 + x.n;
+    if (impl_->graft) impl_->graft->commit_verify(slot, x.n - 1);
     std::vector<std::vector<int32_t>> out(1);
     auto td0 = std::chrono::steady_clock::now();
     const bool tp_col = (impl_->C > 1 && !impl_->row_split);
@@ -3314,6 +3391,10 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
       }
     }
     impl_->pos[static_cast<size_t>(slot)] = p0 + x.n;
+    if (impl_->graft) {
+      const int accepted_node = x.path ? x.path[x.n - 1] : (x.n - 1);
+      impl_->graft->commit_verify(slot, accepted_node);
+    }
   }
   if (any_off_chain) {
     impl_->dflash->save_step_features(total_R);
@@ -3832,6 +3913,7 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
   }
   impl_->pos[static_cast<size_t>(slot)] = meta.pos;
   impl_->reset_slot_transient(slot);
+  if (impl_->graft) impl_->graft->reset_slot(slot);
   return true;
 }
 

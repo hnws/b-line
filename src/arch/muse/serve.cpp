@@ -12,6 +12,9 @@
 #include "xenithium/arch/muse/config.hpp"
 #include "xenithium/arch/muse/engine_model.hpp"
 #include "xenithium/arch/muse/vision.hpp"
+#include "engram_graft/graft_adapter.hpp"
+#include "engram_graft/graft_plan.hpp"
+#include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -59,6 +62,23 @@ void check(const serve::Options &o) {
     }
   }
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
+  if (!o.engram_graft.empty()) {
+    if (tp2_row)
+      throw serve::OptionError("Muse --engram-graft requires TP1 or TP2/TP4 weight split (set XEN_MUSE_TP2_ROW=0)");
+    try {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      (void)engram_graft::load_layer1_plan(l1_json);
+      (void)engram_graft::resolve_donor_tokenizer_dir(o.engram_tables);
+      if (ad.meta.d_model != 6656)
+        throw serve::OptionError("Muse --engram-graft d_model mismatch (expected 6656, got " +
+                                 std::to_string(ad.meta.d_model) + ")");
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError(std::string("Muse --engram-graft invalid: ") + e.what());
+    }
+  }
 }
 
 int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 1024; }
@@ -101,7 +121,35 @@ class Backend final : public serve::Backend {
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;
     }
+    if (!o.engram_graft.empty()) {
+      const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
+      const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables);
+      const auto l1_plan = engram_graft::load_layer1_plan(l1_json);
+      auto store = std::make_shared<engram_graft::GraftRowStore>(l1_plan, engram_graft::default_graft_cache_config());
+      const std::string store_desc = store->describe();
+      auto hasher = std::make_shared<engram_graft::Layer1Hasher>(l1_plan);
+      auto donor_tok = engram_graft::load_donor_tokenizer(engram_graft::resolve_donor_tokenizer_dir(o.engram_tables));
+      eo.engram_graft_path = o.engram_graft;
+      eo.engram_tables_dir = o.engram_tables;
+      eo.engram_graft_sha256 = ad.meta.adapter_sha256;
+      eo.engram_graft_alpha = static_cast<float>(o.engram_graft_alpha);
+      eo.engram_graft_tau = ad.meta.tau;
+      std::vector<sycl::queue *> gqs;
+      gqs.reserve(static_cast<size_t>(o.tp));
+      for (int c = 0; c < o.tp; ++c) gqs.push_back(&fab_->compute(static_cast<size_t>(c)));
+      engram_layer_ = std::make_unique<engram_graft::GraftLayer>(
+          gqs, ad, std::move(store), std::move(hasher),
+          std::max(64, o.drafter_tree_wide + 1), /*hc_streams=*/1,
+          static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
+          engram_graft::StreamLayout::Planar, std::move(donor_tok));
+      std::fprintf(stderr,
+                   "server: muse Layer-1 Engram graft loaded (%s, sha256=%.12s, alpha=%.3f, tau=%.4f, TP%d GPU %.1f MiB, %s)\n",
+                   o.engram_graft.c_str(), ad.meta.adapter_sha256.c_str(), o.engram_graft_alpha,
+                   static_cast<double>(ad.meta.tau), o.tp,
+                   static_cast<double>(engram_layer_->device_bytes()) / 1048576.0, store_desc.c_str());
+    }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (engram_layer_) model_->set_engram_graft(engram_layer_.get());
     if (eo.snapshots > 0)
       std::fprintf(stderr,
                    "server: prefix cache on: up to %d snapshots of %.1f MiB in host RAM (sliding + drafter KV rings, 0.000 GiB VRAM), mark from %d tokens\n",
@@ -140,12 +188,20 @@ class Backend final : public serve::Backend {
                    pack_dir.c_str(), vst.load_seconds);
     }
   }
+  ~Backend() override {
+    if (model_) model_->set_engram_graft(nullptr);
+    media_hook_.reset();
+    vision_store_.reset();
+    model_.reset();
+    engram_layer_.reset();
+  }
   core::StepModel &step_model() override { return *model_; }
   int64_t vocab() const override { return model_->vocab(); }
   double prefill_part_ms() const override { return 0.0; }
   server::MediaHook *media() override { return media_hook_.get(); }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
-  void start(core::BatchEngine &engine, const text::Tokenizer &, bool warm) override {
+  void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warm) override {
+    if (engram_layer_) engram_layer_->bind_recipient_tokenizer(&tok);
     engine.set_warmup_pending(true);
     if (warm) {
       core::WarmRequest r;
@@ -161,6 +217,7 @@ class Backend final : public serve::Backend {
  private:
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
   std::unique_ptr<EngineModel> model_;
   std::unique_ptr<MuseVisionStore> vision_store_;
   std::unique_ptr<MuseMediaHook> media_hook_;
