@@ -98,6 +98,12 @@ int main() {
   expect(*f, tools, with_tools, "a call cut off by the token limit keeps what closed",
          " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:par",
          {"", "", R"(get_weather({"city": "Paris"}))"});
+  const auto named = [](const std::string &n) { return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n</atem:invoke>\n</atem:function_calls><|eot|>"; };
+  for (const char *q : {"get_weather.get_weather", "functions.get_weather", "tools.get_weather", "default.get_weather"})
+    expect(*f, tools, with_tools, std::string("a needless namespace is dropped: ") + q, named(q), {"", "", "get_weather({})"});
+  for (const char *q : {"other.get_weather", "functions.rm_rf", "functions.fs.read", "get_weather.rm_rf"})  // still not calls
+    expect(*f, tools, with_tools, std::string("an undeclared name stays content: ") + q, named(q),
+           {"", std::string("<atem:function_calls>\n<atem:invoke name=\"") + q + "\">\n</atem:invoke>\n</atem:function_calls>", ""});
   std::printf("chat-muse: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -142,6 +142,7 @@ class MuseParser final : public OutputParser {
       if (v1 == string_view::npos) break;
       pos = v1 + pend.size();
     }
+    if (tools_ && !known(name)) name = declared_name(name);
     if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
       first_ = true;
       emit(Delta::content, raw, out);
@@ -161,6 +162,16 @@ class MuseParser final : public OutputParser {
       if (n && *n == name) return true;
     }
     return false;
+  }
+
+  // Muse now and then qualifies a tool the request declares without a namespace: "Read.Read", "functions.Read",
+  // "tools.Read" or "default.Read". Only when the name as written is not declared and the part after its single dot is.
+  std::string declared_name(const std::string &name) const {
+    const size_t dot = name.find('.');
+    if (dot == std::string::npos || name.find('.', dot + 1) != std::string::npos || !schemas_ || !schemas_->is_array()) return name;
+    const std::string ns = name.substr(0, dot), leaf = name.substr(dot + 1);
+    const bool redundant = ns == leaf || ns == "functions" || ns == "tools" || ns == "default";
+    return redundant && known(leaf) ? leaf : name;
   }
 
   const bool tools_, no_calls_;
