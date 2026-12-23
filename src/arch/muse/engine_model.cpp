@@ -431,6 +431,10 @@ struct EngineModel::Impl {
       fn(reinterpret_cast<char *>(S.kv_k[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
       fn(reinterpret_cast<char *>(S.kv_v[static_cast<size_t>(l)] + tok_off * hd), b_bytes);
     }
+    if (kvqsa && cfg.local[static_cast<size_t>(l)] == 0) {
+      const int gi = kvqsa->global_index(l);
+      if (gi >= 0) fn(kvqsa->block_keys(c, gi, slot), static_cast<size_t>(n_pages) * MuseKvQsa::kKeyBytesPerPage);
+    }
   }
 
   bool ensure_bounce(int c) {
@@ -582,7 +586,7 @@ struct EngineModel::Impl {
         loc_rp = cs[0].ring_pages[static_cast<size_t>(l)];
         loc_shard_bytes += static_cast<size_t>(loc_rp) * bpp;
       } else {
-        glob_page_shard_bytes += bpp;
+        glob_page_shard_bytes += bpp + (kvqsa && kvqsa->global_index(l) >= 0 ? MuseKvQsa::kKeyBytesPerPage : 0);
       }
     }
     df_card_bytes.assign(static_cast<size_t>(C), 0);
